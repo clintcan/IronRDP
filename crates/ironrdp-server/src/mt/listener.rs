@@ -314,6 +314,17 @@ const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 /// or two (the reliable and the lossy flow).
 const MAX_PEERS: usize = 256;
 
+/// How much of a peer's delivered byte-stream is kept for the ClientHello sniff
+/// log. The stream itself is fed to TLS/DTLS chunk by chunk; keeping all of it
+/// would let a peer grow the server's memory without bound.
+const INBOUND_SNIFF_BYTES: usize = 16;
+
+/// The most decrypted MS-RDPEMT data a peer may have waiting for the rest of a
+/// PDU: two of the largest PDUs (an 8-bit header length plus a 16-bit payload
+/// length). More can only mean a malformed or hostile stream, so the peer is
+/// dropped instead of buffering it.
+const MAX_EMT_PENDING: usize = 2 * (255 + 65_535);
+
 /// Whether a peer last heard from at `last_seen_ms` is past its timeout at
 /// `now_ms`; `confirmed` is [`Peer::confirmed`].
 fn peer_expired(confirmed: bool, last_seen_ms: u64, now_ms: u64) -> bool {
@@ -535,6 +546,24 @@ async fn ship_outbound(
 struct EmtTunnelOutcome {
     bound_cookie: Option<[u8; 16]>,
     response: Option<Vec<u8>>,
+    /// The pending tunnel data is malformed or oversized: drop the peer.
+    drop_peer: bool,
+}
+
+/// Whether `buf` (decrypted tunnel data not yet parsed) can never become a valid
+/// PDU: a header length below the fixed header size (which `peek_pdu_len` would
+/// wait on forever) or more pending data than two of the largest PDUs.
+/// A random RDPEUDP initial sequence number, or `None` if the OS RNG fails.
+fn random_isn() -> Option<u32> {
+    let mut b = [0u8; 4];
+    getrandom::getrandom(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn emt_pending_is_invalid(buf: &[u8]) -> bool {
+    use macrdp_rdpeudp::emt::TunnelHeader;
+    let bad_header = buf.len() >= TunnelHeader::FIXED_PART_SIZE && usize::from(buf[3]) < TunnelHeader::FIXED_PART_SIZE;
+    bad_header || buf.len() > MAX_EMT_PENDING
 }
 
 /// Parse complete MS-RDPEMT tunnel PDUs from the *decrypted* plaintext and, on
@@ -642,6 +671,11 @@ fn handle_emt_tunnel(
         }
     }
 
+    if emt_pending_is_invalid(buf) {
+        warn!(%peer_addr, pending = buf.len(), "malformed or oversized MS-RDPEMT data from a UDP peer; dropping the peer");
+        buf.clear();
+        outcome.drop_peer = true;
+    }
     outcome
 }
 
@@ -877,7 +911,10 @@ async fn run_recv_loop(
         let syn_pad_limit = u16::try_from(len).unwrap_or(u16::MAX).min(cfg.mtu);
         let peer = peers.entry(peer_addr).or_insert_with(|| {
             session_counter = session_counter.wrapping_add(1);
-            let initial_seq = cfg.server_isn_seed.wrapping_add(session_counter);
+            // A random ISN per peer: the RDPEUDP open completes only when the peer
+            // acknowledges it (return routability), so it must not be guessable
+            // from the clock or from another peer's ISN.
+            let initial_seq = random_isn().unwrap_or_else(|| cfg.server_isn_seed.wrapping_add(session_counter));
             let mode = if use_lossy {
                 debug!(%peer_addr, "RDPEUDP peer using LOSSY delivery (SYN_LOSSY flow, MACRDP_UDP_LOSSY_DELIVERY)");
                 DeliveryMode::Lossy
@@ -923,9 +960,6 @@ async fn run_recv_loop(
         // still emits outbound retransmits but receives nothing, so only *inbound*
         // bumps this — its `last_seen_ms` then stops advancing and it ages out.
         peer.last_seen_ms = now_ms;
-        if !is_syn_family(data) {
-            peer.confirmed = true;
-        }
 
         // (P2.0 spike) Before anything else, sniff the raw datagram for a DTLS
         // ClientHello. This fires on a *lossy* flow regardless of whether the
@@ -951,6 +985,10 @@ async fn run_recv_loop(
         let was_established = peer.sm.is_established();
         let had_data = Datagram::peek_fec_flags(data).is_some_and(|f| f.contains(FecFlags::DATA));
         let out = peer.sm.step(now_ms, Some(data));
+        // A peer is confirmed once the RDPEUDP open completes, i.e. once it has
+        // acknowledged our ISN. Any datagram from a spoofed source would prove
+        // only that the sender can send, not that it receives at that address.
+        peer.confirmed = peer.sm.is_established();
         let (retransmits, syn_retransmit) = (out.retransmits, out.syn_retransmit);
         bump_loss(retransmits);
         send_datagrams(&socket, peer_addr, out.to_send, peer.syn_pad_limit).await;
@@ -970,10 +1008,12 @@ async fn run_recv_loop(
 
         // M4a: accumulate the reassembled reliable byte-stream the SM delivered.
         // This is the foundation the TLS server (M4b) + EMT tunnel (M4c) consume.
+        let mut drop_peer = false;
         let delivered: usize = out.delivered.iter().map(Vec::len).sum();
         if delivered > 0 {
             for chunk in &out.delivered {
-                peer.inbound.extend_from_slice(chunk);
+                let room = INBOUND_SNIFF_BYTES.saturating_sub(peer.inbound.len());
+                peer.inbound.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
             debug!(
                 %peer_addr,
@@ -1073,6 +1113,7 @@ async fn run_recv_loop(
                             inbound_sink,
                             bound_flag,
                         );
+                        drop_peer |= outcome.drop_peer;
                         if let Some(cookie) = outcome.bound_cookie {
                             bound_addrs.insert(cookie, peer_addr);
                         }
@@ -1175,6 +1216,7 @@ async fn run_recv_loop(
                         inbound_sink,
                         bound_flag,
                     );
+                    drop_peer |= outcome.drop_peer;
                     if let Some(cookie) = outcome.bound_cookie {
                         // (M5c) Record cookie -> this peer so server-originated
                         // tunnel data (keyed by the same cookie) reaches it.
@@ -1223,6 +1265,14 @@ async fn run_recv_loop(
                 expected = peer.sm.recv_next(),
                 "RDPEUDP DATA datagram delivered nothing (receive-sequence mismatch)"
             );
+        }
+        if drop_peer {
+            if let Some(gone) = peers.remove(&peer_addr)
+                && let Some(flag) = gone.bound_flag
+            {
+                flag.store(false, core::sync::atomic::Ordering::Relaxed);
+            }
+            bound_addrs.retain(|_, a| *a != peer_addr);
         }
     }
 }
@@ -1350,31 +1400,88 @@ mod tests {
         assert!(reply(&clients[0], l.local_addr(), &syn(64)).await.is_some());
     }
 
-    /// A client that answers the SYN+ACK is kept and gets the idle keepalive;
-    /// one that never does (a spoofed SYN) is dropped first and gets nothing
-    /// after its SYN+ACK. Takes one keepalive interval (~10 s).
+    /// A client's ACK of a SYN+ACK whose ISN was `server_isn`.
+    fn ack_of(server_isn: u32) -> Vec<u8> {
+        // A well-formed ACK carries an ack vector (here empty), as real clients' do.
+        macrdp_rdpeudp::datagram::Datagram::ack(
+            server_isn as i32,
+            64,
+            macrdp_rdpeudp::pdu::AckVectorHeader { elements: Vec::new() },
+        )
+        .encode()
+        .expect("encode an ACK")
+    }
+
+    /// The ISN a SYN+ACK carries.
+    fn isn_of(syn_ack: &[u8]) -> u32 {
+        macrdp_rdpeudp::datagram::Datagram::decode(syn_ack)
+            .expect("a SYN+ACK")
+            .syn
+            .expect("SYN data")
+            .initial_seq
+    }
+
+    /// A client that acknowledges the SYN+ACK's ISN is kept and gets the idle
+    /// keepalive. One that never answers (a spoofed SYN), and one that answers
+    /// with a guessed ISN (a blind sender), are dropped and get nothing after
+    /// their SYN+ACK. Takes one keepalive interval (~10 s).
     #[tokio::test]
     async fn only_a_peer_that_answered_gets_keepalives() {
         let l = listener().await;
         let answered = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let spoofed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        assert!(reply(&answered, l.local_addr(), &syn(1232)).await.is_some());
+        let guessed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syn_ack = reply(&answered, l.local_addr(), &syn(1232)).await.expect("SYN+ACK");
         assert!(reply(&spoofed, l.local_addr(), &syn(1232)).await.is_some());
-        // The client's ACK of the SYN+ACK.
-        let mut ack = Vec::new();
-        ack.extend_from_slice(&0u32.to_be_bytes());
-        ack.extend_from_slice(&64u16.to_be_bytes());
-        ack.extend_from_slice(&0x0004u16.to_be_bytes()); // ACK
-        answered.send_to(&ack, l.local_addr()).await.unwrap();
+        let guessed_syn_ack = reply(&guessed, l.local_addr(), &syn(1232)).await.expect("SYN+ACK");
+
+        answered
+            .send_to(&ack_of(isn_of(&syn_ack)), l.local_addr())
+            .await
+            .unwrap();
+        // A blind sender doesn't see its SYN+ACK: any ISN but the real one.
+        let wrong = isn_of(&guessed_syn_ack).wrapping_add(1);
+        guessed.send_to(&ack_of(wrong), l.local_addr()).await.unwrap();
 
         let wait = Duration::from_millis(macrdp_rdpeudp::state::DEFAULT_KEEPALIVE_MS + 1_500);
-        let (mut buf_a, mut buf_b) = ([0u8; 2048], [0u8; 2048]);
-        let (kept, dropped) = tokio::join!(
+        let (mut buf_a, mut buf_b, mut buf_c) = ([0u8; 2048], [0u8; 2048], [0u8; 2048]);
+        let (kept, dropped, blind) = tokio::join!(
             tokio::time::timeout(wait, answered.recv_from(&mut buf_a)),
             tokio::time::timeout(wait, spoofed.recv_from(&mut buf_b)),
+            tokio::time::timeout(wait, guessed.recv_from(&mut buf_c)),
         );
         assert!(kept.is_ok(), "a peer that answered got no keepalive");
         assert!(dropped.is_err(), "a peer that never answered was still sent to");
+        assert!(blind.is_err(), "a peer that acked a guessed ISN was still sent to");
+    }
+
+    /// Each peer gets its own unpredictable ISN: consecutive peers' ISNs are not
+    /// a counter apart, so one connection's ISN doesn't reveal the next.
+    #[tokio::test]
+    async fn isns_are_not_predictable_from_another_peer() {
+        let l = listener().await;
+        let mut isns = Vec::new();
+        for _ in 0..4 {
+            let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            isns.push(isn_of(&reply(&c, l.local_addr(), &syn(1232)).await.expect("SYN+ACK")));
+        }
+        let steps: Vec<u32> = isns.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+        assert!(steps.iter().any(|d| *d > 1_000), "ISNs look sequential: {isns:x?}");
+    }
+
+    #[test]
+    fn invalid_tunnel_data_is_detected() {
+        // Header length below the fixed header size: `peek_pdu_len` would wait forever.
+        assert!(emt_pending_is_invalid(&[0x02, 0x10, 0x00, 0x03]));
+        // A valid header, still waiting for its payload: fine.
+        assert!(!emt_pending_is_invalid(&[0x02, 0x10, 0x00, 0x04]));
+        assert!(!emt_pending_is_invalid(&[0x02]));
+        // More pending than two of the largest PDUs: not a stream to wait on.
+        let mut big = vec![0x02, 0xff, 0xff, 0xff];
+        big.resize(MAX_EMT_PENDING + 1, 0);
+        assert!(emt_pending_is_invalid(&big));
+        big.truncate(MAX_EMT_PENDING);
+        assert!(!emt_pending_is_invalid(&big));
     }
 
     #[test]
