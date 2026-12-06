@@ -289,6 +289,10 @@ impl RdpdrHandle {
         let mut entries = Vec::new();
         let mut initial = true;
         loop {
+            if entries.len() >= MAX_DIR_ENTRIES {
+                warn!(dir_path, limit = MAX_DIR_ENTRIES, "RDPDR: directory listing truncated");
+                break;
+            }
             let (completion_id, rx) = self.router.register();
             let mut header = self.io_header(device_id, completion_id, MajorFunction::DirectoryControl);
             header.file_id = file_id;
@@ -329,7 +333,13 @@ impl RdpdrHandle {
                     break;
                 }
             };
-            if entry.file_name == "." || entry.file_name == ".." {
+            if !is_listable_name(&entry.file_name) {
+                if !(entry.file_name == "." || entry.file_name == "..") {
+                    warn!(
+                        len = entry.file_name.len(),
+                        "RDPDR: skipping a directory entry no Windows file can have"
+                    );
+                }
                 continue;
             }
             let is_dir = entry.file_attributes.contains(FileAttributes::FILE_ATTRIBUTE_DIRECTORY);
@@ -1171,6 +1181,23 @@ impl SvcServerProcessor for RdpdrDriveServer {}
 
 /// The search pattern for an initial query-directory request: the directory
 /// path with a trailing `\*` wildcard (relative to the drive root).
+/// The most entries [`RdpdrHandle::list_dir`] returns for one directory. The
+/// client answers one entry per request for as long as it likes, so without a
+/// limit a client could grow the list without end.
+const MAX_DIR_ENTRIES: usize = 100_000;
+
+/// Whether a client-reported directory entry name is one a Windows file can
+/// have: not `.` or `..`, not empty, no `/`, `\` or NUL, at most 255 UTF-16
+/// units. Anything else comes from a broken or hostile client, and a `/`
+/// would also split the name when it is used as a path component.
+fn is_listable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && name.encode_utf16().count() <= 255
+}
+
 fn query_pattern(dir: &str) -> String {
     if dir.is_empty() || dir == "\\" {
         "\\*".to_owned()
@@ -1220,6 +1247,89 @@ impl StaticChannelFactory for RdpdrDriveChannelFactory {
 
 #[cfg(test)]
 mod tests {
+    /// A client that answers every directory query with one more entry, never
+    /// with NO_MORE_FILES, gets cut off at MAX_DIR_ENTRIES.
+    #[tokio::test]
+    async fn a_listing_the_client_never_ends_is_cut_off() {
+        use ironrdp_core::WriteCursor;
+        use ironrdp_rdpdr::pdu::efs::{FileDirectoryInformation, Information};
+
+        use super::*;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = IoRouter::new();
+        let handle = RdpdrHandle::new(tx, router.clone());
+        // Each request waits for its answer, and completion ids count up from 0:
+        // 0 is the create, then directory queries, then the close.
+        let client = tokio::spawn(async move {
+            let mut id = 0u32;
+            while rx.recv().await.is_some() {
+                let reply = DeviceIoResponse {
+                    device_id: 1,
+                    completion_id: id,
+                    io_status: NtStatus::SUCCESS,
+                };
+                let body = if id == 0 {
+                    let r = DeviceCreateResponse {
+                        device_io_reply: reply,
+                        file_id: 7,
+                        information: Information::empty(),
+                    };
+                    let mut b = vec![0; r.size()];
+                    r.encode(&mut WriteCursor::new(&mut b)).unwrap();
+                    b
+                } else {
+                    let r = ClientDriveQueryDirectoryResponse {
+                        device_io_reply: reply,
+                        buffer: Some(FileInformationClass::Directory(FileDirectoryInformation {
+                            next_entry_offset: 0,
+                            file_index: 0,
+                            creation_time: 0,
+                            last_access_time: 0,
+                            last_write_time: 0,
+                            change_time: 0,
+                            end_of_file: 0,
+                            allocation_size: 0,
+                            file_attributes: FileAttributes::FILE_ATTRIBUTE_NORMAL,
+                            file_name: format!("f{id}"),
+                        })),
+                    };
+                    let mut b = vec![0; r.size()];
+                    r.encode(&mut WriteCursor::new(&mut b)).unwrap();
+                    b
+                };
+                router.deliver(id, body);
+                id += 1;
+            }
+        });
+        let entries = tokio::time::timeout(core::time::Duration::from_secs(60), handle.list_dir(1, "\\"))
+            .await
+            .expect("the listing ends")
+            .unwrap();
+        assert_eq!(entries.len(), MAX_DIR_ENTRIES);
+        drop(handle);
+        client.abort();
+    }
+
+    #[test]
+    fn only_names_a_windows_file_can_have_are_listed() {
+        use super::is_listable_name;
+        for ok in ["a.txt", "Program Files", "日本語", &"x".repeat(255), &"😀".repeat(127)] {
+            assert!(is_listable_name(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            &"x".repeat(256),
+            &"😀".repeat(128),
+        ] {
+            assert!(!is_listable_name(bad), "{bad:?}");
+        }
+    }
     use super::*;
 
     /// A `DR_WRITE_RSP` body: the `DeviceIoResponse` header (device 1, completion 7,
