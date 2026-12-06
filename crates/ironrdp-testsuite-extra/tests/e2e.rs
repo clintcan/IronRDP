@@ -10012,3 +10012,99 @@ async fn on_authenticated_reaches_an_embedder_calling_run_connection() {
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(!outcomes[0].0);
 }
+
+/// Records each `on_authenticated_from` call with the address it reports.
+#[derive(Default)]
+struct PeerAuthOutcomes(StdMutex<Vec<(Option<SocketAddr>, bool)>>);
+
+struct PeerAuthRecorder(Arc<PeerAuthOutcomes>);
+
+impl server::ConnectionHandler for PeerAuthRecorder {
+    fn on_authenticated_from(&mut self, peer: Option<SocketAddr>, success: bool, _reason: Option<&str>) {
+        self.0.0.lock().unwrap().push((peer, success));
+    }
+}
+
+impl PeerAuthOutcomes {
+    fn outcomes(&self) -> Vec<(Option<SocketAddr>, bool)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Connects with `config`, returning the client's local address and the connection result.
+async fn connect_recording_addr(
+    addr: SocketAddr,
+    config: connector::Config,
+) -> (
+    SocketAddr,
+    connector::ConnectorResult<(Framed<TokioStream<TlsStream<TcpStream>>>, connector::ConnectionResult)>,
+) {
+    let seen = Arc::new(StdMutex::new(None));
+    let seen_in = Arc::clone(&seen);
+    let result = connect_client_with(
+        addr,
+        move |client_addr| {
+            *seen_in.lock().unwrap() = Some(client_addr);
+            connector::ClientConnector::new(config, client_addr)
+        },
+        |stream| stream,
+    )
+    .await;
+    let client_addr = seen.lock().unwrap().expect("the connector was built");
+    (client_addr, result)
+}
+
+// oracle: mutant passing `None` (or another connection's address) as the peer on the accept-loop path.
+#[tokio::test]
+async fn on_authenticated_from_reports_the_refused_clients_address() {
+    let recorded = Arc::new(PeerAuthOutcomes::default());
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(PeerAuthRecorder(Arc::clone(&recorded)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (client_addr, result) = connect_recording_addr(addr, wrong_password_client_config()).await;
+        assert!(result.is_err(), "the logon is refused");
+        assert!(
+            poll_until(|| !recorded.outcomes().is_empty()).await,
+            "not called in time"
+        );
+        server_task.abort();
+        (client_addr, recorded.outcomes())
+    }));
+    let (client_addr, outcomes) = tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(outcomes, vec![(Some(client_addr), false)]);
+}
+
+// A brute-force counter must see a candidate's refusal, attributed to the candidate, while another session is live.
+// oracle: mutant leaving the candidate's peer unset, or not reporting a candidate's CredSSP outcome.
+#[tokio::test]
+async fn on_authenticated_from_reports_a_refused_preemption_candidate() {
+    let recorded = Arc::new(PeerAuthOutcomes::default());
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(PeerAuthRecorder(Arc::clone(&recorded)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (live_addr, live) = connect_recording_addr(addr, hybrid_client_config()).await;
+        let live = live.expect("the first client logs on");
+        let (candidate_addr, result) = connect_recording_addr(addr, wrong_password_client_config()).await;
+        assert!(result.is_err(), "the candidate's logon is refused");
+        assert!(
+            poll_until(|| recorded.outcomes().len() == 2).await,
+            "not called in time: {:?}",
+            recorded.outcomes()
+        );
+        drop(live);
+        server_task.abort();
+        (live_addr, candidate_addr, recorded.outcomes())
+    }));
+    let (live_addr, candidate_addr, outcomes) = tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(outcomes, vec![(Some(live_addr), true), (Some(candidate_addr), false)]);
+}

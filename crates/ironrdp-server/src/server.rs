@@ -478,6 +478,17 @@ pub trait ConnectionHandler: Send {
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
         let _ = (success, reason);
     }
+
+    /// [`Self::on_authenticated`] with the address of the client that authenticated or failed to, when the
+    /// transport has one. Under [`ConnectionPolicy::Preempt`] candidates negotiate concurrently with each other,
+    /// so the address from the latest [`Self::on_accept`] need not be this client's; a handler that keys state by
+    /// address (a brute-force counter) should implement this instead.
+    ///
+    /// The default calls [`Self::on_authenticated`].
+    fn on_authenticated_from(&mut self, peer: Option<SocketAddr>, success: bool, reason: Option<&str>) {
+        let _ = peer;
+        self.on_authenticated(success, reason);
+    }
 }
 
 /// Outcome of a successful [`CredentialValidator::validate`] call.
@@ -2169,6 +2180,8 @@ struct ServerCredentialsHandler {
     authenticated_credentials: Option<Credentials>,
     /// The handler told the CredSSP outcome, see [`ConnectionHandler::on_authenticated`].
     auth_observer: Option<SharedConnectionHandler>,
+    /// The client's address, reported with the CredSSP outcome; see [`ConnectionHandler::on_authenticated_from`].
+    peer: Option<SocketAddr>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -3500,7 +3513,7 @@ where
         .await;
         with_connection_handler(credentials_handler.auth_observer.as_ref(), |h| {
             let reason = result.as_ref().err().map(ToString::to_string);
-            h.on_authenticated(result.is_ok(), reason.as_deref());
+            h.on_authenticated_from(credentials_handler.peer, result.is_ok(), reason.as_deref());
         });
         result.map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
     }
@@ -3737,6 +3750,7 @@ where
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
             auth_observer: ctx.connection_handler.clone(),
+            peer,
             ..ServerCredentialsHandler::default()
         },
     );
@@ -4830,7 +4844,7 @@ impl RdpServer {
         let local_addr = stream
             .local_addr()
             .map_err(|error| ServerError::io("get local address", error))?;
-        let pending = self.prepare_pending_connection().await;
+        let pending = self.prepare_pending_connection(stream.peer_addr().ok()).await;
         let Some(mut connection) = pending
             .negotiate_and_authenticate(stream, TransportTls::Managed)
             .await?
@@ -4871,7 +4885,7 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let pending = self.prepare_pending_connection().await;
+        let pending = self.prepare_pending_connection(self.connection_peer_addr).await;
         let Some(negotiated) = pending.negotiate_and_authenticate(stream, tls).await? else {
             return Ok(());
         };
@@ -4879,7 +4893,8 @@ impl RdpServer {
         self.finalize_negotiated(negotiated).await
     }
 
-    async fn prepare_pending_connection(&mut self) -> PendingConnection {
+    /// `peer` is reported with the CredSSP outcome; see [`ConnectionHandler::on_authenticated_from`].
+    async fn prepare_pending_connection(&mut self, peer: Option<SocketAddr>) -> PendingConnection {
         self.clear_bound_connection();
 
         // Before negotiation, so nothing the previous session left queued can
@@ -4901,6 +4916,7 @@ impl RdpServer {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
                 auth_observer: self.connection_handler.clone(),
+                peer,
                 ..ServerCredentialsHandler::default()
             },
         );
