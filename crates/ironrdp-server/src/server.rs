@@ -2814,7 +2814,13 @@ impl ConnectionState {
                     return self.handle_io_channel_data(data);
                 }
                 if Some(data.channel_id) == context.message_channel_id {
-                    let outputs = self.handle_message_channel_data(context.now_ms, data);
+                    let mut outputs = self.handle_message_channel_data(context.now_ms, data);
+                    // (macrdp 35)
+                    outputs.extend(
+                        self.autodetect_follow_up(context)?
+                            .into_iter()
+                            .map(ConnectionOutput::ResponseFrame),
+                    );
                     // (macrdp 12) The empty Soft-Sync a successful response may owe.
                     #[cfg(feature = "multitransport")]
                     let outputs =
@@ -3272,6 +3278,28 @@ impl ConnectionState {
             frames.push(encode_autodetect_request(pdu, message_channel_id, user_channel_id)?);
         }
         Ok(frames)
+    }
+
+    /// (macrdp 35) The auto-detect requests owed right after a client message
+    /// on the MCS message channel, in order: the session's first RTT probe if
+    /// none is out yet, then a Network Characteristics Result if the message
+    /// completed one. Without this, both wait for the next tick of
+    /// [`Self::drive_autodetect`], so the first result came 1-2 s after the
+    /// first bracketed write. The result keeps its own pacing (see
+    /// `AutoDetectManager::build_netchar_result`).
+    fn autodetect_follow_up(&mut self, context: &PduContext) -> ServerResult<Vec<Vec<u8>>> {
+        let (Some(ad), Some(message_channel_id)) = (self.autodetect.as_mut(), context.message_channel_id) else {
+            return Ok(Vec::new());
+        };
+        let requests = [
+            ad.first_rtt_request(context.now_ms),
+            ad.build_netchar_result(context.now_ms),
+        ];
+        requests
+            .into_iter()
+            .flatten()
+            .map(|request| encode_autodetect_request(request, message_channel_id, context.user_channel_id))
+            .collect()
     }
 
     fn handle_message_channel_data(&mut self, now_ms: u64, data: SendDataRequest<'_>) -> Vec<ConnectionOutput> {
@@ -10553,5 +10581,120 @@ mod cliprdr_timeout_tests {
         let mut conn = ConnectionState::default();
 
         assert!(conn.drive_cliprdr_timeouts(1002).unwrap().is_empty());
+    }
+}
+
+// (macrdp 35)
+#[cfg(all(test, feature = "egfx"))]
+mod autodetect_follow_up_tests {
+    use ironrdp_core::WriteBuf;
+    use ironrdp_pdu::rdp::autodetect::{
+        AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu, BW_RESULTS_CONTINUOUS,
+    };
+
+    use super::*;
+
+    const IO_CHANNEL_ID: u16 = 1003;
+    const DRDYNVC_CHANNEL_ID: u16 = 1004;
+    const USER_CHANNEL_ID: u16 = 1007;
+    const MESSAGE_CHANNEL_ID: u16 = 1008;
+
+    fn context(now_ms: u64) -> PduContext {
+        PduContext {
+            io_channel_id: IO_CHANNEL_ID,
+            user_channel_id: USER_CHANNEL_ID,
+            message_channel_id: Some(MESSAGE_CHANNEL_ID),
+            udp_available: false,
+            now_ms,
+        }
+    }
+
+    fn client_says(conn: &mut ConnectionState, now_ms: u64, response: AutoDetectResponse) -> Vec<AutoDetectRequest> {
+        let mut frame = WriteBuf::new();
+        mcs::encode_send_data_request(
+            USER_CHANNEL_ID,
+            MESSAGE_CHANNEL_ID,
+            &AutoDetectRspPdu::new(response),
+            &mut frame,
+        )
+        .expect("encode the response");
+        conn.process_x224(&context(now_ms), &frame.into_inner())
+            .expect("process the response")
+            .into_iter()
+            .map(|output| {
+                let ConnectionOutput::ResponseFrame(frame) = output else {
+                    panic!("expected a response frame, got {output:?}");
+                };
+                let indication = decode::<X224<SendDataIndication<'_>>>(&frame)
+                    .expect("an MCS indication")
+                    .0;
+                assert_eq!(indication.channel_id, MESSAGE_CHANNEL_ID);
+                decode::<rdp::autodetect::AutoDetectReqPdu>(&indication.user_data)
+                    .expect("an auto-detect request")
+                    .request
+            })
+            .collect()
+    }
+
+    // oracle: mutant dropping the follow-up, or sending the result before the RTT is known.
+    /// The first result goes out as soon as the client has answered both the
+    /// first bracketed write and the early RTT probe, not on a later tick.
+    #[test]
+    fn the_first_result_follows_the_client_answers_without_a_tick() {
+        let mut conn = ConnectionState {
+            autodetect: Some(AutoDetectManager::new()),
+            ..ConnectionState::default()
+        };
+        let outputs = conn
+            .encode_egfx_over_tcp(
+                &context(0),
+                DRDYNVC_CHANNEL_ID,
+                vec![ironrdp_svc::SvcMessage::from(vec![1; 64 * 1024])],
+            )
+            .expect("encode the batch");
+        let ConnectionOutput::ResponseFrame(start) = &outputs[0] else {
+            panic!("expected the Start first");
+        };
+        let start = decode::<X224<SendDataIndication<'_>>>(start)
+            .expect("an MCS indication")
+            .0;
+        let start = decode::<rdp::autodetect::AutoDetectReqPdu>(&start.user_data)
+            .expect("an auto-detect request")
+            .request;
+
+        // The bandwidth answer: no RTT yet, so a probe and no result.
+        let replies = client_says(
+            &mut conn,
+            40,
+            AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number: start.sequence_number(),
+                response_type: BW_RESULTS_CONTINUOUS,
+                time_delta_ms: 40,
+                byte_count: 64 * 1024,
+            },
+        );
+        let [AutoDetectRequest::RttRequest { sequence_number, .. }] = replies.as_slice() else {
+            panic!("expected only an RTT probe, got {replies:?}");
+        };
+
+        // The RTT answer completes the picture: the result goes out now.
+        let replies = client_says(
+            &mut conn,
+            45,
+            AutoDetectResponse::RttResponse {
+                sequence_number: *sequence_number,
+            },
+        );
+        let [
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                base_rtt_ms: Some(5),
+                bandwidth_kbps: Some(bandwidth_kbps),
+                ..
+            },
+        ] = replies.as_slice()
+        else {
+            panic!("expected only a result, got {replies:?}");
+        };
+        assert_eq!(*bandwidth_kbps, 64 * 1024 * 8 / 40);
     }
 }
