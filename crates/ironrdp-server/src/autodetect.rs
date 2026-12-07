@@ -225,6 +225,18 @@ impl AutoDetectManager {
         AutoDetectRequest::rtt_continuous(seq)
     }
 
+    /// (macrdp 35) An RTT probe to send now, outside the tick: `Some` only while
+    /// the session has no RTT sample and no probe is out. A Network
+    /// Characteristics Result needs both an RTT and a bandwidth figure, so
+    /// without this the first result waits for the next tick's probe and then
+    /// for the tick after its answer, 1-2 s with a 1 s tick.
+    pub fn first_rtt_request(&mut self, now_ms: u64) -> Option<AutoDetectRequest> {
+        if self.min_rtt_ms.is_some() || !self.pending_probes.is_empty() {
+            return None;
+        }
+        Some(self.send_rtt_request(now_ms))
+    }
+
     /// Advance the bandwidth measurement state machine by one tick, returning
     /// a PDU to send when the machine has one, or `None` otherwise.
     ///
@@ -838,6 +850,18 @@ mod connect_time_tests {
         bracketed(&mut ad, 2_000, 3_000);
         assert_eq!(ad.burst_bandwidth_kbps(), Some(3_000));
         assert_eq!(reported_bandwidth(ad.build_netchar_result(5_000)), Some(3_000));
+    }
+
+    /// One early probe per session, and none once a sample is in.
+    #[test]
+    fn the_first_rtt_request_is_sent_once_and_only_without_a_sample() {
+        let mut ad = AutoDetectManager::new();
+        let Some(AutoDetectRequest::RttRequest { sequence_number, .. }) = ad.first_rtt_request(0) else {
+            panic!("expected an RTT request");
+        };
+        assert!(ad.first_rtt_request(1).is_none(), "a probe is already out");
+        ad.handle_response(&AutoDetectResponse::RttResponse { sequence_number }, 5);
+        assert!(ad.first_rtt_request(6).is_none(), "a sample is in");
     }
 
     /// The connect-time Results don't match a stale sequence number.
