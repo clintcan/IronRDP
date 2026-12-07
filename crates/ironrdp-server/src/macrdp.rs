@@ -550,16 +550,18 @@ const CONNECT_TIME_BW_PAYLOAD_LEN: usize = 8 * 1024;
 /// (macrdp 35) The connect-time auto-detect hook of the finalize loop, called by
 /// `ironrdp_acceptor::accept_finalize_with_hooks` at the acceptor's window.
 /// Runs [`connect_time_autodetect`] only when auto-detect is enabled (`ad` is
-/// the connection's manager).
+/// the connection's manager) and the embedder opted in to the connect-time
+/// phase (`enabled`, see `RdpServer::enable_connect_time_autodetect`).
 pub(super) async fn connect_time_autodetect_hook<S>(
     framed: &mut Framed<S>,
     window: ironrdp_acceptor::ConnectTimeAutoDetectWindow,
+    enabled: bool,
     ad: Option<&mut AutoDetectManager>,
 ) -> ironrdp_connector::ConnectorResult<()>
 where
     S: FramedRead + FramedWrite,
 {
-    if let Some(ad) = ad {
+    if let Some(ad) = ad.filter(|_| enabled) {
         connect_time_autodetect(framed, window, ad)
             .await
             .map_err(|e| ironrdp_connector::custom_err!("connect-time auto-detect", e))?;
@@ -572,7 +574,7 @@ where
 /// `ironrdp_acceptor::accept_finalize_with_hooks`): an RTT Measure Request, then
 /// a Bandwidth Measure Start, a 256 KiB payload burst and a Stop, then a Network
 /// Characteristics Result. The bandwidth measured here is what later results
-/// report (see `AutoDetectManager::connect_time_bandwidth_kbps`).
+/// report (see `AutoDetectManager::burst_bandwidth_kbps`).
 ///
 /// Starts the connection with a fresh `AutoDetectManager`, so no figure from a
 /// previous client is reported to this one. Each reply is awaited for at most
@@ -670,7 +672,7 @@ where
             AutoDetectOutcome::Rtt(ms) => Some(ms),
             _ => None,
         }),
-        bandwidth_kbps = ?ad.connect_time_bandwidth_kbps(),
+        bandwidth_kbps = ?ad.burst_bandwidth_kbps(),
         "Connect-time auto-detect done"
     );
     Ok(())
