@@ -98,7 +98,7 @@ zstd-safe = { version = "7.2", optional = true }
 # (macrdp, `multitransport`) macrdp's own sans-I/O RDPEUDP wire codecs + reliability
 # state machine (vendor/macrdp-rdpeudp in clintcan/macrdp; unrelated to upstream's
 # ironrdp-rdpeudp). macrdp patches this to its own path.
-macrdp-rdpeudp = { git = "https://github.com/clintcan/macrdp", rev = "69fb62da05c8e77663c8ae91742c8cb7e73ca955", optional = true }
+macrdp-rdpeudp = { git = "https://github.com/clintcan/macrdp", rev = "cfaf8042f590eaf46e5d2b7738b72f6068c4fad3", optional = true }
 getrandom = { version = "0.2", optional = true } # (macrdp, `multitransport`) offer cookie
 # (macrdp, `multitransport`) DTLS 1.2 server for the lossy (`UdpFecL`) flow, sans-I/O
 # over boring's custom-BIO `SslStream`. BoringSSL is vendored and built from source

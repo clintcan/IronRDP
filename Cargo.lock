@@ -3062,6 +3062,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-core"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b2b5b0378bdb42744fee09578015cfbf33a4cbf8d52910eeef0e3b77baa8889"
+dependencies = [
+ "ironrdp-error 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
 name = "ironrdp-daemon"
 version = "0.1.0"
 dependencies = [
@@ -4380,10 +4389,10 @@ dependencies = [
 [[package]]
 name = "macrdp-rdpeudp"
 version = "0.1.0"
-source = "git+https://github.com/clintcan/macrdp?rev=69fb62da05c8e77663c8ae91742c8cb7e73ca955#69fb62da05c8e77663c8ae91742c8cb7e73ca955"
+source = "git+https://github.com/clintcan/macrdp?rev=cfaf8042f590eaf46e5d2b7738b72f6068c4fad3#cfaf8042f590eaf46e5d2b7738b72f6068c4fad3"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core 0.2.1",
+ "ironrdp-core 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
