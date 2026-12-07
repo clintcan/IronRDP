@@ -1606,6 +1606,9 @@ pub struct RdpServer {
     connection_peer_addr: Option<SocketAddr>,
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
+    /// (macrdp 35) Whether auto-detect also runs the connect-time phase; see
+    /// [`Self::enable_connect_time_autodetect`].
+    connect_time_autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
@@ -3960,6 +3963,7 @@ impl RdpServer {
             close_timeout: CLOSE_TIMEOUT,
             connection_peer_addr: None,
             autodetect_enabled: false,
+            connect_time_autodetect_enabled: false,
             heartbeat: None,
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
@@ -4475,6 +4479,17 @@ impl RdpServer {
     /// path, starting from scratch.
     pub fn enable_autodetect(&mut self) {
         self.autodetect_enabled = true;
+    }
+
+    /// (macrdp 35) With auto-detect enabled, also run Optional Connect-Time
+    /// Auto-Detection ([MS-RDPBCGR] 1.3.8): an RTT probe and a 256 KiB payload
+    /// burst before licensing. Off by default: it delays the first picture
+    /// (about 80 ms on a LAN), and the first large graphics write, bracketed
+    /// in the session, measures the link as well.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn enable_connect_time_autodetect(&mut self) {
+        self.connect_time_autodetect_enabled = true;
     }
 
     /// Enable periodic Server Heartbeat PDUs (MS-RDPBCGR 2.2.16.1).
@@ -7517,7 +7532,9 @@ impl RdpServer {
             // behavior.
             // (macrdp 35) `_with_hooks`: the connect-time auto-detect runs
             // inside this future, so FINALIZE_TIMEOUT bounds it too. It only
-            // runs when auto-detect is enabled and the client opened the window.
+            // runs when auto-detect and its connect-time phase are enabled and
+            // the client opened the window.
+            let connect_time_autodetect = self.connect_time_autodetect_enabled;
             let autodetect = &mut conn.autodetect;
             let finalize = ironrdp_acceptor::accept_finalize_with_hooks(
                 framed,
@@ -7537,7 +7554,10 @@ impl RdpServer {
                     }));
                 },
                 // (macrdp 35)
-                async |framed, window| macrdp::connect_time_autodetect_hook(framed, window, autodetect.as_mut()).await,
+                async |framed, window| {
+                    macrdp::connect_time_autodetect_hook(framed, window, connect_time_autodetect, autodetect.as_mut())
+                        .await
+                },
             );
             let (new_framed, result) = match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
                 Ok(res) => res.map_err_kind("failed to accept client during finalize", ServerErrorKind::Connector)?,
