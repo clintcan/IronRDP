@@ -105,7 +105,8 @@ pub use server::{
     CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator,
     IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer, RdpServerHandle,
     RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle, SessionOutcome,
-    StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus, pick_remotefx_entropy_coder,
+    StaticChannelFactory, TcpConnectionSource, TransportTls, WindowingOrders, WindowingOrdersStatus,
+    pick_remotefx_entropy_coder,
 };
 #[cfg(feature = "__test")]
 pub use server::{

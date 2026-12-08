@@ -1314,6 +1314,21 @@ impl<S> IncomingConnection<S> {
         self.tag = tag;
         self
     }
+
+    /// The same connection with its stream wrapped by `f`, keeping everything
+    /// else the source recorded about it. A [`ConnectionSource`] that combines
+    /// several sources uses it to give their connections one stream type.
+    #[must_use]
+    pub fn map_stream<T>(self, f: impl FnOnce(S) -> T) -> IncomingConnection<T> {
+        IncomingConnection {
+            stream: f(self.stream),
+            tls: self.tls,
+            peer: self.peer,
+            local_addr: self.local_addr,
+            tag: self.tag,
+            link_rtt_ms: self.link_rtt_ms, // (macrdp 15)
+        }
+    }
 }
 
 /// A connection that negotiated and authenticated while another session was
@@ -1415,8 +1430,35 @@ pub trait ConnectionSource: Send {
 }
 
 /// The TCP socket [`RdpServer::run`] binds, as a [`ConnectionSource`].
-struct TcpConnectionSource {
+/// The TCP listener [`RdpServer::run`] serves, as a [`ConnectionSource`]: an
+/// embedder that serves TCP alongside another source binds one and combines
+/// the two, so its TCP connections are accepted exactly as `run`'s are.
+pub struct TcpConnectionSource {
     listener: tokio::net::TcpListener,
+}
+
+impl TcpConnectionSource {
+    /// Binds `addr` as [`RdpServer::run`] does: `SO_REUSEADDR` on Unix, so a
+    /// restart doesn't fail on a socket still in `TIME_WAIT` (not on Windows,
+    /// where it would let a second process bind the same port), and an IPv6
+    /// address listens dual-stack where the platform does by default.
+    pub fn bind(addr: SocketAddr) -> std::io::Result<Self> {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        Ok(Self {
+            listener: socket.listen(LISTENER_BACKLOG)?,
+        })
+    }
+
+    /// The address the listener is bound to.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
 }
 
 #[async_trait::async_trait]
@@ -5009,44 +5051,13 @@ impl RdpServer {
     /// Bind the configured address and serve RDP connections until
     /// [`ServerEvent::Quit`] is received or the event channel closes.
     pub async fn run(&mut self) -> ServerResult<()> {
-        // Create socket with control over options before binding.
-        // Using TcpSocket instead of TcpListener::bind() allows setting
-        // SO_REUSEADDR and IPv6 dual-stack mode.
-        let socket = match self.opts.addr {
-            SocketAddr::V4(_) => TcpSocket::new_v4().map_err(|e| ServerError::io("create IPv4 socket", e))?,
-            SocketAddr::V6(_) => {
-                // IPv6 socket: on Linux, dual-stack is the default
-                // (net.ipv6.bindv6only=0), so IPv4 clients connect as
-                // IPv4-mapped addresses (::ffff:x.x.x.x). On platforms
-                // where IPV6_V6ONLY defaults to 1 (Windows, some BSDs),
-                // only IPv6 clients will be accepted and a separate IPv4
-                // listener would be needed.
-                TcpSocket::new_v6().map_err(|e| ServerError::io("create IPv6 socket", e))?
-            }
-        };
-
-        // SO_REUSEADDR prevents EADDRINUSE when restarting the server while
-        // the previous socket is still in TIME_WAIT. Only set on Unix;
-        // on Windows SO_REUSEADDR has different semantics that allow a
-        // second process to bind the same port, which is a security risk.
-        #[cfg(unix)]
-        socket
-            .set_reuseaddr(true)
-            .map_err(|e| ServerError::io("set SO_REUSEADDR", e))?;
-
-        socket
-            .bind(self.opts.addr)
-            .map_err(|e| ServerError::io("bind listen address", e))?;
-
-        let listener = socket
-            .listen(LISTENER_BACKLOG)
-            .map_err(|e| ServerError::io("start listener", e))?;
-        let local_addr = listener.local_addr().map_err(|e| ServerError::io("local_addr", e))?;
+        let mut source =
+            TcpConnectionSource::bind(self.opts.addr).map_err(|e| ServerError::io("bind listen address", e))?;
+        let local_addr = source.local_addr().map_err(|e| ServerError::io("local_addr", e))?;
 
         debug!("Listening for connections on {local_addr}");
         self.local_addr = Some(local_addr);
 
-        let mut source = TcpConnectionSource { listener };
         self.serve(&mut source).await
     }
 
@@ -8483,6 +8494,47 @@ impl ConnectionSetupHandler for RdpServer {
         });
         debug!(?bound_size, "Connection binder installed display/input handlers");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod connection_source_tests {
+    use core::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    /// A combining source re-wraps each connection's stream; nothing the
+    /// source recorded about the connection may be lost on the way.
+    #[test]
+    fn map_stream_keeps_what_the_source_recorded() {
+        let peer = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 50_000));
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 3390));
+        let mut incoming = IncomingConnection::new(7u8, TransportTls::Managed, Some(peer))
+            .with_local_addr(local)
+            .with_tag(42);
+        incoming.link_rtt_ms = Some(13);
+
+        let mapped = incoming.map_stream(|n| u32::from(n) * 2);
+
+        assert_eq!(mapped.stream, 14);
+        assert!(matches!(mapped.tls, TransportTls::Managed));
+        assert_eq!(mapped.peer, Some(peer));
+        assert_eq!(mapped.local_addr, Some(local));
+        assert_eq!(mapped.tag, 42);
+        assert_eq!(mapped.link_rtt_ms, Some(13));
+    }
+
+    #[tokio::test]
+    async fn the_public_tcp_source_accepts_as_run_does() {
+        let mut source = TcpConnectionSource::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");
+        let addr = source.local_addr().expect("local_addr");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+
+        let incoming = source.accept().await.expect("accept").expect("a connection");
+
+        assert_eq!(incoming.peer, Some(client.local_addr().expect("client addr")));
+        assert_eq!(incoming.local_addr, Some(addr));
+        assert!(incoming.stream.nodelay().expect("nodelay"));
     }
 }
 
