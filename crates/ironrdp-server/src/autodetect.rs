@@ -108,14 +108,14 @@ pub struct AutoDetectManager {
     /// response alone must not re-arm reporting of a bandwidth figure that may
     /// be several measurements stale.
     bandwidth_is_fresh: bool,
-    /// (macrdp 35) Bandwidth from this connection's connect-time
-    /// measurement, which sends a dedicated payload burst. Reported in every
-    /// Network Characteristics Result in preference to `bandwidth_kbps`: the
-    /// continuous measurement counts only the
-    /// ordinary traffic between Start and Stop, so on a server that sends less
-    /// than the link can carry it reports the send rate, and a client then warns
-    /// that the network is slow when it isn't.
-    connect_time_bandwidth_kbps: Option<u32>,
+    /// (macrdp 35) Bandwidth from the latest measurement of a burst: the
+    /// connect-time payload burst, or one bracketed graphics write of at least
+    /// [`BW_BRACKET_MIN_BYTES`]. Reported in every Network Characteristics
+    /// Result in preference to `bandwidth_kbps`: a tick window counts only the
+    /// ordinary traffic between Start and Stop, so on an idle screen it reports
+    /// the send rate (often 0), and a client then warns that the network is
+    /// slow when it isn't.
+    burst_bandwidth_kbps: Option<u32>,
 }
 
 /// Result of [`AutoDetectManager::handle_response()`].
@@ -147,7 +147,12 @@ enum PendingBandwidth {
     /// that never answers. A bracketed measurement carries over the time its
     /// Start was sent. A tick window has no clock when its Stop goes out, so
     /// it stays `None` until the first expiry pass that sees it stamps it.
-    AwaitingResults { sequence: u16, since_ms: Option<u64> },
+    /// `burst` is true for a bracketed measurement (macrdp 35).
+    AwaitingResults {
+        sequence: u16,
+        since_ms: Option<u64>,
+        burst: bool,
+    },
     /// (macrdp 35) The connect-time Start, payloads and Stop have
     /// been sent; awaiting the client's connect-time Bandwidth Measure Results.
     ConnectTime { sequence: u16 },
@@ -167,7 +172,7 @@ impl AutoDetectManager {
             rtt_is_fresh: false,
             bandwidth_is_fresh: false,
             min_rtt_ms: None,
-            connect_time_bandwidth_kbps: None,
+            burst_bandwidth_kbps: None,
         }
     }
 
@@ -202,9 +207,10 @@ impl AutoDetectManager {
         }
     }
 
-    /// (macrdp 35) The connect-time bandwidth, once measured.
-    pub fn connect_time_bandwidth_kbps(&self) -> Option<u32> {
-        self.connect_time_bandwidth_kbps
+    /// (macrdp 35) The bandwidth of the latest measured burst (connect-time
+    /// or bracketed write), if any.
+    pub fn burst_bandwidth_kbps(&self) -> Option<u32> {
+        self.burst_bandwidth_kbps
     }
 
     /// Generate an RTT Measure Request PDU for continuous detection.
@@ -217,6 +223,18 @@ impl AutoDetectManager {
         let seq = self.allocate_sequence();
         self.pending_probes.push((seq, now_ms));
         AutoDetectRequest::rtt_continuous(seq)
+    }
+
+    /// (macrdp 35) An RTT probe to send now, outside the tick: `Some` only while
+    /// the session has no RTT sample and no probe is out. A Network
+    /// Characteristics Result needs both an RTT and a bandwidth figure, so
+    /// without this the first result waits for the next tick's probe and then
+    /// for the tick after its answer, 1-2 s with a 1 s tick.
+    pub fn first_rtt_request(&mut self, now_ms: u64) -> Option<AutoDetectRequest> {
+        if self.min_rtt_ms.is_some() || !self.pending_probes.is_empty() {
+            return None;
+        }
+        Some(self.send_rtt_request(now_ms))
     }
 
     /// Advance the bandwidth measurement state machine by one tick, returning
@@ -244,6 +262,7 @@ impl AutoDetectManager {
                     self.pending_bw = Some(PendingBandwidth::AwaitingResults {
                         sequence,
                         since_ms: None,
+                        burst: false,
                     });
                     return Some(AutoDetectRequest::bw_stop_continuous(sequence));
                 }
@@ -319,6 +338,7 @@ impl AutoDetectManager {
         self.pending_bw = Some(PendingBandwidth::AwaitingResults {
             sequence,
             since_ms: Some(since_ms),
+            burst: true,
         });
         Some(AutoDetectRequest::bw_stop_continuous(sequence))
     }
@@ -360,8 +380,8 @@ impl AutoDetectManager {
         if !self.rtt_is_fresh && !self.bandwidth_is_fresh {
             return None;
         }
-        // (macrdp 35) The connect-time figure wins; see the field.
-        let bandwidth_kbps = self.connect_time_bandwidth_kbps.or(self.bandwidth_kbps)?;
+        // (macrdp 35) The burst figure wins; see the field.
+        let bandwidth_kbps = self.burst_bandwidth_kbps.or(self.bandwidth_kbps)?;
         let base_rtt_ms = self.min_rtt_ms?;
         let snapshot = self.snapshot()?;
 
@@ -423,19 +443,15 @@ impl AutoDetectManager {
                 byte_count,
                 ..
             } => {
-                // (macrdp 35) Also the connect-time transaction.
-                let connect_time = matches!(
-                    self.pending_bw,
-                    Some(PendingBandwidth::ConnectTime { sequence }) if sequence == *sequence_number
-                );
-                let awaiting = connect_time
-                    || matches!(
-                        self.pending_bw,
-                        Some(PendingBandwidth::AwaitingResults { sequence, .. }) if sequence == *sequence_number
-                    );
-                if !awaiting {
-                    return AutoDetectOutcome::Unmatched;
-                }
+                // (macrdp 35) Also the connect-time transaction; it and a
+                // bracketed write measure a burst.
+                let burst = match self.pending_bw {
+                    Some(PendingBandwidth::ConnectTime { sequence }) if sequence == *sequence_number => true,
+                    Some(PendingBandwidth::AwaitingResults { sequence, burst, .. }) if sequence == *sequence_number => {
+                        burst
+                    }
+                    _ => return AutoDetectOutcome::Unmatched,
+                };
                 self.pending_bw = None;
                 // A transaction that completes without a usable figure clears the
                 // previous one rather than leaving it in place, so a run of failures
@@ -443,8 +459,8 @@ impl AutoDetectManager {
                 // reporting an increasingly stale bandwidth.
                 self.bandwidth_kbps = measured_bandwidth_kbps(*time_delta_ms, *byte_count);
                 // (macrdp 35)
-                if connect_time {
-                    self.connect_time_bandwidth_kbps = self.bandwidth_kbps;
+                if burst {
+                    self.burst_bandwidth_kbps = self.bandwidth_kbps;
                 }
                 if self.bandwidth_kbps.is_some() {
                     self.bandwidth_is_fresh = true;
@@ -704,7 +720,7 @@ mod connect_time_tests {
             ad.handle_response(&results(sequence, BW_RESULTS_CONNECT_TIME, 100_000), 1_010),
             AutoDetectOutcome::Bandwidth(Some(100_000))
         );
-        assert_eq!(ad.connect_time_bandwidth_kbps(), Some(100_000));
+        assert_eq!(ad.burst_bandwidth_kbps(), Some(100_000));
         assert_eq!(reported_bandwidth(ad.build_netchar_result(1_010)), Some(100_000));
     }
 
@@ -766,8 +782,86 @@ mod connect_time_tests {
             ad.build_bandwidth_measure();
         }
         ad.handle_response(&results(sequence_number, BW_RESULTS_CONTINUOUS, 3_000), 10);
-        assert_eq!(ad.connect_time_bandwidth_kbps(), None);
+        assert_eq!(ad.burst_bandwidth_kbps(), None);
         assert_eq!(reported_bandwidth(ad.build_netchar_result(5_000)), Some(3_000));
+    }
+
+    /// Answer one RTT probe, so a Network Characteristics Result can be built.
+    fn answer_rtt(ad: &mut AutoDetectManager, now_ms: u64) {
+        let AutoDetectRequest::RttRequest { sequence_number, .. } = ad.send_rtt_request(now_ms) else {
+            panic!("expected an RTT request");
+        };
+        ad.handle_response(&AutoDetectResponse::RttResponse { sequence_number }, now_ms + 2);
+    }
+
+    /// Measure one bracketed write and answer it with `kbps`.
+    fn bracketed(ad: &mut AutoDetectManager, now_ms: u64, kbps: u32) {
+        let Some(AutoDetectRequest::BandwidthMeasureStart { sequence_number, .. }) =
+            ad.begin_bandwidth_measure(super::BW_BRACKET_MIN_BYTES, now_ms)
+        else {
+            panic!("expected a bracketed Bandwidth Measure Start");
+        };
+        assert!(ad.end_bandwidth_measure().is_some());
+        assert_eq!(
+            ad.handle_response(&results(sequence_number, BW_RESULTS_CONTINUOUS, kbps), now_ms + 10),
+            AutoDetectOutcome::Bandwidth(Some(kbps))
+        );
+    }
+
+    /// Without the connect-time phase, the first large write measures the
+    /// link, and an idle tick window after it (here 0 kbit/s) does not replace
+    /// that figure in the results.
+    #[test]
+    fn an_idle_tick_window_does_not_replace_a_bracketed_figure() {
+        let mut ad = AutoDetectManager::new();
+        answer_rtt(&mut ad, 0);
+        bracketed(&mut ad, 0, 40_000);
+        assert_eq!(ad.burst_bandwidth_kbps(), Some(40_000));
+        assert_eq!(reported_bandwidth(ad.build_netchar_result(1_000)), Some(40_000));
+
+        let mut start = None;
+        for _ in 0..8 {
+            start = start.or(ad.build_bandwidth_measure());
+        }
+        let Some(AutoDetectRequest::BandwidthMeasureStart { sequence_number, .. }) = start else {
+            panic!("expected a tick-window Bandwidth Measure Start");
+        };
+        for _ in 0..5 {
+            ad.build_bandwidth_measure();
+        }
+        let idle = AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number,
+            response_type: BW_RESULTS_CONTINUOUS,
+            time_delta_ms: 5_000,
+            byte_count: 148,
+        };
+        assert_eq!(ad.handle_response(&idle, 20), AutoDetectOutcome::Bandwidth(Some(0)));
+        answer_rtt(&mut ad, 3_000);
+        assert_eq!(reported_bandwidth(ad.build_netchar_result(5_000)), Some(40_000));
+    }
+
+    /// A later bracketed write replaces the earlier burst figure, so the
+    /// results follow a link that changed.
+    #[test]
+    fn a_later_bracketed_figure_replaces_the_earlier_one() {
+        let mut ad = AutoDetectManager::new();
+        answer_rtt(&mut ad, 0);
+        bracketed(&mut ad, 0, 40_000);
+        bracketed(&mut ad, 2_000, 3_000);
+        assert_eq!(ad.burst_bandwidth_kbps(), Some(3_000));
+        assert_eq!(reported_bandwidth(ad.build_netchar_result(5_000)), Some(3_000));
+    }
+
+    /// One early probe per session, and none once a sample is in.
+    #[test]
+    fn the_first_rtt_request_is_sent_once_and_only_without_a_sample() {
+        let mut ad = AutoDetectManager::new();
+        let Some(AutoDetectRequest::RttRequest { sequence_number, .. }) = ad.first_rtt_request(0) else {
+            panic!("expected an RTT request");
+        };
+        assert!(ad.first_rtt_request(1).is_none(), "a probe is already out");
+        ad.handle_response(&AutoDetectResponse::RttResponse { sequence_number }, 5);
+        assert!(ad.first_rtt_request(6).is_none(), "a sample is in");
     }
 
     /// The connect-time Results don't match a stale sequence number.
@@ -779,7 +873,7 @@ mod connect_time_tests {
             ad.handle_response(&results(sequence.wrapping_add(1), BW_RESULTS_CONNECT_TIME, 1), 0),
             AutoDetectOutcome::Unmatched
         );
-        assert_eq!(ad.connect_time_bandwidth_kbps(), None);
+        assert_eq!(ad.burst_bandwidth_kbps(), None);
     }
 
     /// A connect-time transaction still pending when the session expires
