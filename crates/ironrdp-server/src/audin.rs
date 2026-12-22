@@ -128,9 +128,12 @@ fn pcm_format(n_channels: u16, n_samples_per_sec: u32) -> AudioFormat {
 }
 
 /// The PCM formats macrdp is willing to RECEIVE from the client's mic: 44.1 kHz
-/// 16-bit, mono or stereo — see [`PCM_SAMPLE_RATE`].
+/// 16-bit, stereo or mono — see [`PCM_SAMPLE_RATE`]. Stereo comes first: mstsc
+/// on Windows 11 (build 26100) sends half the samples it should in mono (441
+/// bytes per 10 ms packet, so the voice plays fast and choppy) and the full
+/// stream in stereo (macrdp#427).
 pub fn server_input_formats() -> Vec<AudioFormat> {
-    vec![pcm_format(1, PCM_SAMPLE_RATE), pcm_format(2, PCM_SAMPLE_RATE)]
+    vec![pcm_format(2, PCM_SAMPLE_RATE), pcm_format(1, PCM_SAMPLE_RATE)]
 }
 
 /// Whether macrdp can take audio in this format — the check applied to whatever
@@ -143,14 +146,22 @@ pub fn is_acceptable_capture_format(format: &AudioFormat) -> bool {
         && matches!(format.n_channels, 1 | 2)
 }
 
-/// The first acceptable format in the client's Formats reply, with its index in
-/// that list — the Open PDU's `initialFormat` must be that index, not 0.
+/// The acceptable format to open from the client's Formats reply, with its index
+/// in that list — the Open PDU's `initialFormat` must be that index, not 0.
+/// Stereo wins wherever the client lists it (see [`server_input_formats`] for
+/// why); otherwise the first acceptable format.
 pub fn choose_capture_format(client_formats: &[AudioFormat]) -> Option<(u32, &AudioFormat)> {
-    client_formats
+    let mut acceptable = client_formats
         .iter()
         .enumerate()
-        .find(|(_, f)| is_acceptable_capture_format(f))
-        .and_then(|(i, f)| Some((u32::try_from(i).ok()?, f)))
+        .filter(|(_, f)| is_acceptable_capture_format(f));
+    let first = acceptable.next()?;
+    let chosen = if first.1.n_channels == 2 {
+        first
+    } else {
+        acceptable.find(|(_, f)| f.n_channels == 2).unwrap_or(first)
+    };
+    Some((u32::try_from(chosen.0).ok()?, chosen.1))
 }
 
 /// Build a `MSG_SNDIN_FORMATS` body: `NumFormats(u32) | cbSizeFormatsPacket(u32) |
@@ -424,6 +435,22 @@ mod tests {
         fn build_processor(&self) -> AudinServer {
             AudinServer::new(None)
         }
+    }
+
+    /// Stereo is offered first and chosen wherever the client lists it; mono
+    /// only when it is all the client can do (macrdp#427).
+    #[test]
+    fn stereo_is_preferred_whatever_the_client_s_order() {
+        let stereo = pcm_format(2, PCM_SAMPLE_RATE);
+        let mono = pcm_format(1, PCM_SAMPLE_RATE);
+        assert_eq!(server_input_formats(), vec![stereo.clone(), mono.clone()]);
+
+        let pick = |formats: &[AudioFormat]| choose_capture_format(formats).map(|(i, f)| (i, f.n_channels));
+        assert_eq!(pick(&[mono.clone(), stereo.clone()]), Some((1, 2)));
+        assert_eq!(pick(&[stereo.clone(), mono.clone()]), Some((0, 2)));
+        assert_eq!(pick(&[pcm_format(2, 48_000), mono.clone()]), Some((1, 1)));
+        assert_eq!(pick(&[pcm_format(2, 48_000), mono, stereo]), Some((2, 2)));
+        assert_eq!(pick(&[pcm_format(2, 48_000)]), None);
     }
 
     #[test]
