@@ -529,10 +529,13 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                 }
                 let now = Instant::now();
                 let first = *self.first_sample_at.get_or_insert(now);
-                // Throttled ≤1/s summary at info, so it shows under the default filter.
+                // An info summary at the first sample and then once a minute, so it
+                // shows under the default filter without filling the log: once a
+                // second, a camera streaming all day filled macrdp's 10 MB log in
+                // about 6.5 hours.
                 if self
                     .last_log_at
-                    .map(|t| now.saturating_duration_since(t).as_millis() >= 1000)
+                    .map(|t| now.saturating_duration_since(t).as_secs() >= 60)
                     .unwrap_or(true)
                 {
                     self.last_log_at = Some(now);
@@ -544,7 +547,7 @@ impl DvcProcessor for RdCameraDeviceProcessor {
                         samples = self.samples,
                         last_frame_bytes = frame_len,
                         avg_fps = format_args!("{fps:.1}"),
-                        "MS-RDPECAM sample received (Phase-1 GREEN \u{2014} frames are flowing)"
+                        "MS-RDPECAM samples are flowing"
                     );
                 }
                 // Keep the pipeline full: one request in, one out.
