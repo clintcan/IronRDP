@@ -150,6 +150,13 @@ struct Peer {
     last_seen_ms: u64,
 }
 
+impl Peer {
+    /// Bound to a session: its tunnel's cookie matched one the server issued.
+    fn is_bound(&self) -> bool {
+        self.inbound_sink.is_some()
+    }
+}
+
 /// (P2.0 spike) Scan a raw RDPEUDP datagram for a **DTLS handshake** record — the
 /// signal that a client opened a *lossy* flow (vs a TLS ClientHello on a reliable
 /// flow). A DTLS record header is ContentType `0x16` (handshake) followed by the
@@ -241,6 +248,39 @@ fn is_syn_family(bytes: &[u8]) -> bool {
     Datagram::peek_fec_flags(bytes).is_some_and(|f| f.contains(FecFlags::SYN))
 }
 
+/// Whether `bytes` is a SYN that decodes, SYN data included: only that opens a
+/// flow. A datagram with the SYN flag but nothing behind it would create a peer
+/// whose state machine never left `Listen`.
+fn opens_flow(bytes: &[u8]) -> bool {
+    Datagram::decode(bytes).is_ok_and(|dg| dg.syn.is_some())
+}
+
+/// The most peers one address may hold. A client uses two flows (reliable and
+/// lossy), and a reconnect can overlap the old ones; more is one host trying
+/// to fill the table.
+const MAX_PEERS_PER_ADDRESS: usize = 8;
+
+/// A SYN from the address of a live bound tunnel replaces it only once the
+/// tunnel has been silent this long, so a spoofed SYN can't tear down a
+/// working tunnel. A client that really reconnects from the same port
+/// retransmits its SYN until then; a live client is never silent this long
+/// (mstsc's idle keepalive is 15 s apart, but its frame acks are far more
+/// often while a tunnel carries anything).
+const REPLACE_LIVE_TUNNEL_AFTER_MS: u64 = 5_000;
+
+/// Whether a SYN may replace the established peer at its address: always for
+/// one no session owns, and for a bound tunnel only once it has been silent
+/// for [`REPLACE_LIVE_TUNNEL_AFTER_MS`].
+fn may_replace(bound: bool, silent_ms: u64) -> bool {
+    !bound || silent_ms >= REPLACE_LIVE_TUNNEL_AFTER_MS
+}
+
+/// Whether a new peer fits: the table holds `peers` in all, `from_address` of
+/// them from the new peer's address.
+fn room_for_peer(peers: usize, from_address: usize) -> bool {
+    peers < MAX_PEERS && from_address < MAX_PEERS_PER_ADDRESS
+}
+
 /// Send every datagram the SM produced, zero-padding SYN-family packets to
 /// `pad_to` (MS-RDPEUDP path-MTU validation; see [`Peer::syn_pad_limit`]). A
 /// send error is per-datagram (UDP), so log and keep going.
@@ -260,6 +300,8 @@ async fn send_datagrams(socket: &UdpSocket, peer_addr: SocketAddr, to_send: Vec<
 /// This is what keeps the RTO retransmit clock running when neither inbound nor
 /// outbound traffic is flowing — without it a lossy link deadlocks (see the
 /// `retransmit_tick` rationale in `run_recv_loop`). Idle ticks emit nothing.
+/// Steps every established peer on the timer, and returns the retransmits of
+/// the bound ones (the loss signal; see `bump_loss`).
 async fn pump_peers_on_timer(
     socket: &UdpSocket,
     peers: &mut HashMap<SocketAddr, Peer>,
@@ -273,7 +315,9 @@ async fn pump_peers_on_timer(
         }
         let out = peer.sm.step(now_ms, None);
         let (retransmits, syn_retransmit) = (out.retransmits, out.syn_retransmit);
-        total_retransmits += retransmits;
+        if peer.is_bound() {
+            total_retransmits += retransmits;
+        }
         if !out.to_send.is_empty() {
             send_datagrams(socket, *addr, out.to_send, mtu.min(peer.syn_pad_limit)).await;
         }
@@ -693,6 +737,8 @@ async fn run_recv_loop(
 ) {
     // Accumulate reliable retransmits into the shared loss-signal counter (no-op
     // when not wired). Closure over the Option so the 3 step sites stay one-liners.
+    // Callers pass only a bound tunnel's retransmits: an unauthenticated peer's
+    // must not steer a session's congestion control.
     let bump_loss = |n: usize| {
         if n > 0
             && let Some(c) = &congestion_retransmits
@@ -880,6 +926,13 @@ async fn run_recv_loop(
         // binds cleanly. (A SYN on a still-HANDSHAKING peer is a normal SYN
         // retransmit — `is_established()` gates that out.)
         if is_syn_family(data) && peers.get(&peer_addr).is_some_and(|p| p.sm.is_established()) {
+            let replaceable = peers
+                .get(&peer_addr)
+                .is_none_or(|p| may_replace(p.is_bound(), now_ms.saturating_sub(p.last_seen_ms)));
+            if !replaceable {
+                debug!(%peer_addr, "RDPEUDP SYN on a live bound tunnel's address; ignoring it until the tunnel goes quiet");
+                continue;
+            }
             if let Some(stale) = peers.remove(&peer_addr) {
                 // Third Peer-removal site (after tunnel-death and the idle GC):
                 // lower a surviving bound flag so the server's per-wave
@@ -899,12 +952,18 @@ async fn run_recv_loop(
         // while there's room: anything else from an unknown address is dropped
         // without creating state or answering (#308).
         if !peers.contains_key(&peer_addr) {
-            if !is_syn_family(data) {
+            if !opens_flow(data) {
                 trace!(%peer_addr, "UDP datagram from an unknown peer is not a SYN; dropping");
                 continue;
             }
-            if peers.len() >= MAX_PEERS {
-                debug!(%peer_addr, max = MAX_PEERS, "UDP peer table full; ignoring a new SYN");
+            let from_address = peers.keys().filter(|a| a.ip() == peer_addr.ip()).count();
+            if !room_for_peer(peers.len(), from_address) {
+                debug!(
+                    %peer_addr,
+                    peers = peers.len(),
+                    from_address,
+                    "UDP peer table full, or this address holds its share; ignoring a new SYN"
+                );
                 continue;
             }
         }
@@ -990,7 +1049,9 @@ async fn run_recv_loop(
         // only that the sender can send, not that it receives at that address.
         peer.confirmed = peer.sm.is_established();
         let (retransmits, syn_retransmit) = (out.retransmits, out.syn_retransmit);
-        bump_loss(retransmits);
+        if peer.is_bound() {
+            bump_loss(retransmits);
+        }
         send_datagrams(&socket, peer_addr, out.to_send, peer.syn_pad_limit).await;
         if retransmits > 0 || syn_retransmit {
             // The reliable transport recovered lost packets — the signal a
@@ -1234,11 +1295,16 @@ async fn run_recv_loop(
                         }
                     }
                     handshake_done = !tls_err && !tls.is_handshaking();
+                    // A failed TLS connection stays failed: drop the peer rather
+                    // than run every later datagram into it (and log each one).
+                    drop_peer |= tls_err;
                 }
                 if !tls_out.is_empty() {
                     let o = sm.enqueue(now_ms, &tls_out);
                     let (retransmits, syn_retransmit) = (o.retransmits, o.syn_retransmit);
-                    bump_loss(retransmits);
+                    if inbound_sink.is_some() {
+                        bump_loss(retransmits);
+                    }
                     send_datagrams(&socket, peer_addr, o.to_send, cfg.mtu).await;
                     if retransmits > 0 || syn_retransmit {
                         debug!(%peer_addr, retransmits, syn_retransmit, "RDPEUDP RTO retransmit (outbound)");
@@ -1382,11 +1448,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_peer_table_has_a_limit_in_all_and_per_address() {
+        assert!(room_for_peer(0, 0));
+        assert!(room_for_peer(MAX_PEERS - 1, MAX_PEERS_PER_ADDRESS - 1));
+        assert!(!room_for_peer(MAX_PEERS, 0), "a full table");
+        assert!(!room_for_peer(10, MAX_PEERS_PER_ADDRESS), "one address's share");
+    }
+
+    #[test]
+    fn a_syn_replaces_a_live_bound_tunnel_only_once_it_went_quiet() {
+        assert!(may_replace(false, 0), "a peer no session owns");
+        assert!(!may_replace(true, 0), "a live tunnel");
+        assert!(!may_replace(true, REPLACE_LIVE_TUNNEL_AFTER_MS - 1));
+        assert!(may_replace(true, REPLACE_LIVE_TUNNEL_AFTER_MS), "a tunnel gone quiet");
+    }
+
+    /// One host can't fill the table: past its share, its new SYNs go
+    /// unanswered (every socket here is 127.0.0.1, one address).
     #[tokio::test]
-    async fn the_peer_table_has_a_limit() {
+    async fn one_address_cannot_fill_the_peer_table() {
         let l = listener().await;
         let mut clients = Vec::new();
-        for _ in 0..MAX_PEERS {
+        for _ in 0..MAX_PEERS_PER_ADDRESS {
             let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             assert!(reply(&c, l.local_addr(), &syn(64)).await.is_some());
             clients.push(c);
@@ -1394,10 +1478,31 @@ mod tests {
         let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert!(
             reply(&late, l.local_addr(), &syn(64)).await.is_none(),
-            "a SYN beyond MAX_PEERS was answered"
+            "a SYN beyond the address's share was answered"
         );
-        // An address already in the table is still served.
+        // A flow already in the table is still served.
         assert!(reply(&clients[0], l.local_addr(), &syn(64)).await.is_some());
+    }
+
+    /// A datagram with the SYN flag but no SYN data opens nothing: it would
+    /// leave a peer in `Listen`, where the return-routability check never runs.
+    #[tokio::test]
+    async fn a_syn_flag_without_syn_data_opens_nothing() {
+        let l = listener().await;
+        let stub = syn(0)[..8].to_vec();
+        assert!(is_syn_family(&stub) && !opens_flow(&stub));
+        // Enough stubs to use up this address's share, if they made peers.
+        let mut stubs = Vec::new();
+        for _ in 0..MAX_PEERS_PER_ADDRESS {
+            let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            assert!(reply(&c, l.local_addr(), &stub).await.is_none());
+            stubs.push(c);
+        }
+        let real = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(
+            reply(&real, l.local_addr(), &syn(64)).await.is_some(),
+            "the stubs made peers (they used up the address's share)"
+        );
     }
 
     /// A client's ACK of a SYN+ACK whose ISN was `server_isn`.
