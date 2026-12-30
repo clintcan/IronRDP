@@ -146,6 +146,53 @@ impl DvcEncode for CameraMsg {}
 /// Builds the sample sink of one per-device channel, when the event loop opens it.
 type SampleSinkSource = Arc<dyn Fn() -> Option<Box<dyn CameraSampleSink>> + Send + Sync>;
 
+/// The factory, shared by every connection's enumerator.
+type SharedFactory = Arc<Mutex<Box<dyn RdCameraServerFactory>>>;
+
+/// (macrdp 19) A camera the client announced, for a factory that opens its
+/// per-device channel itself ([`RdCameraServerFactory::take_device`]), e.g. only
+/// while an app on the server uses the camera. Close the channel with upstream's
+/// [`ServerEvent::CloseDynamicChannel`]; [`CameraDevice::open`] opens it again,
+/// with a fresh device processor.
+#[derive(Clone)]
+pub struct CameraDevice {
+    /// The camera's name as the client gave it.
+    pub device_name: String,
+    /// The per-device channel's name (the client's VirtualChannelName).
+    pub channel_name: String,
+    version: u8,
+    sink_source: Option<SampleSinkSource>,
+    sender: mpsc::UnboundedSender<ServerEvent>,
+}
+
+impl CameraDevice {
+    /// Asks the event loop to open the device's channel; `created` gets the
+    /// channel id when it does. Returns `false` when the server is gone.
+    pub fn open(&self, created: Box<dyn FnOnce(u32) + Send>) -> bool {
+        let channel_name = self.channel_name.clone();
+        let version = self.version;
+        let sink_source = self.sink_source.clone();
+        // The event loop calls `build` when it opens the channel, so the sink is
+        // built then.
+        let build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> = Box::new(move |channel_id| {
+            created(channel_id);
+            let sink = sink_source.and_then(|source| source());
+            Box::new(RdCameraDeviceProcessor::new(channel_name, version, sink))
+        });
+        self.sender.send(ServerEvent::CreateDynamicChannel(build)).is_ok()
+    }
+}
+
+impl core::fmt::Debug for CameraDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CameraDevice")
+            .field("device_name", &self.device_name)
+            .field("channel_name", &self.channel_name)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
 /// MS-RDPECAM enumeration-channel processor: answers version negotiation and, on a
 /// `DEVICE_ADDED_NOTIFICATION`, asks the event loop to open the per-device channel.
 pub struct RdCameraServer {
@@ -153,6 +200,8 @@ pub struct RdCameraServer {
     negotiated_version: u8,
     /// (macrdp 19) The factory's `build_sample_sink`, set by [`RdCameraChannelFactory`].
     sink_source: Option<SampleSinkSource>,
+    /// (macrdp 19) The factory itself, offered each announced camera.
+    factory: Option<SharedFactory>,
 }
 
 impl RdCameraServer {
@@ -167,11 +216,17 @@ impl RdCameraServer {
             sender,
             negotiated_version: 1,
             sink_source: None,
+            factory: None,
         }
     }
 
     fn with_sink_source(mut self, sink_source: SampleSinkSource) -> Self {
         self.sink_source = Some(sink_source);
+        self
+    }
+
+    fn with_factory(mut self, factory: SharedFactory) -> Self {
+        self.factory = Some(factory);
         self
     }
 }
@@ -231,7 +286,7 @@ impl DvcProcessor for RdCameraServer {
                     version,
                     device_name = %device_name,
                     virtual_channel = %channel_name,
-                    "MS-RDPECAM DEVICE_ADDED \u{2014} opening the per-device channel"
+                    "MS-RDPECAM DEVICE_ADDED"
                 );
                 if channel_name.is_empty() {
                     warn!(
@@ -239,27 +294,42 @@ impl DvcProcessor for RdCameraServer {
                     );
                     return Ok(Vec::new());
                 }
-                if let Some(sender) = self.sender.as_ref() {
-                    // The event loop calls `build` when it opens the channel, so the
-                    // sink is built then, once per device.
-                    let version = self.negotiated_version;
-                    let sink_source = self.sink_source.clone();
-                    let build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send> =
-                        Box::new(move |_channel_id| {
-                            let sink = sink_source.and_then(|source| source());
-                            Box::new(RdCameraDeviceProcessor::new(channel_name, version, sink))
-                        });
-                    let _ = sender.send(ServerEvent::CreateDynamicChannel(build));
-                } else {
+                let Some(sender) = self.sender.as_ref() else {
                     warn!(
                         "MS-RDPECAM DEVICE_ADDED but no server-event sender \u{2014} cannot open the per-device channel"
                     );
+                    return Ok(Vec::new());
+                };
+                let device = CameraDevice {
+                    device_name,
+                    channel_name,
+                    version: self.negotiated_version,
+                    sink_source: self.sink_source.clone(),
+                    sender: sender.clone(),
+                };
+                let taken = self.factory.as_ref().is_some_and(|factory| {
+                    factory
+                        .lock()
+                        .expect("camera factory lock poisoned")
+                        .take_device(device.clone())
+                });
+                if taken {
+                    info!(virtual_channel = %device.channel_name, "MS-RDPECAM the factory opens this device's channel when needed");
+                } else {
+                    info!(virtual_channel = %device.channel_name, "MS-RDPECAM opening the per-device channel");
+                    device.open(Box::new(|_| {}));
                 }
                 Ok(Vec::new())
             }
             msg_id::DEVICE_REMOVED_NOTIFICATION => {
                 let channel_name = read_ascii_z(body);
                 info!(version, virtual_channel = %channel_name, "MS-RDPECAM DEVICE_REMOVED");
+                if let Some(factory) = self.factory.as_ref() {
+                    factory
+                        .lock()
+                        .expect("camera factory lock poisoned")
+                        .device_removed(&channel_name);
+                }
                 Ok(Vec::new())
             }
             other => {
@@ -307,6 +377,14 @@ pub trait RdCameraServerFactory: ServerEventSender + Send {
     fn build_sample_sink(&self) -> Option<Box<dyn CameraSampleSink>> {
         None
     }
+    /// (macrdp 19) Offered each camera the client announces. Return `true` to
+    /// open its channel yourself, with [`CameraDevice::open`]; the default
+    /// `false` opens it at once.
+    fn take_device(&self, _device: CameraDevice) -> bool {
+        false
+    }
+    /// (macrdp 19) The client removed the camera whose channel is `channel_name`.
+    fn device_removed(&self, _channel_name: &str) {}
 }
 
 /// (macrdp 19) Attaches the enumerator to each connection through upstream's
@@ -338,7 +416,11 @@ impl DynamicChannelFactory for RdCameraChannelFactory {
                 .expect("camera factory lock poisoned")
                 .build_sample_sink()
         });
-        channels.with_dynamic_channel(processor.with_sink_source(sink_source))
+        channels.with_dynamic_channel(
+            processor
+                .with_sink_source(sink_source)
+                .with_factory(Arc::clone(&self.factory)),
+        )
     }
 }
 
@@ -769,6 +851,91 @@ mod tests {
             encoded(&device.start(9).unwrap()),
             vec![vec![2, msg_id::ACTIVATE_DEVICE_REQUEST]]
         );
+    }
+
+    /// A factory that opens device channels itself (macrdp's on-demand camera).
+    struct Taker {
+        take: bool,
+        taken: Arc<Mutex<Vec<CameraDevice>>>,
+        removed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ServerEventSender for Taker {
+        fn set_sender(&mut self, _sender: mpsc::UnboundedSender<ServerEvent>) {}
+    }
+
+    impl RdCameraServerFactory for Taker {
+        fn build_processor(&self) -> RdCameraServer {
+            RdCameraServer::new()
+        }
+        fn take_device(&self, device: CameraDevice) -> bool {
+            self.taken.lock().unwrap().push(device);
+            self.take
+        }
+        fn device_removed(&self, channel_name: &str) {
+            self.removed.lock().unwrap().push(channel_name.to_owned());
+        }
+    }
+
+    type Taken = (SharedFactory, Arc<Mutex<Vec<CameraDevice>>>, Arc<Mutex<Vec<String>>>);
+
+    fn taker(take: bool) -> Taken {
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let factory: SharedFactory = Arc::new(Mutex::new(Box::new(Taker {
+            take,
+            taken: Arc::clone(&taken),
+            removed: Arc::clone(&removed),
+        })));
+        (factory, taken, removed)
+    }
+
+    #[test]
+    fn a_factory_can_open_a_device_channel_later() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (factory, taken, removed) = taker(true);
+        let mut server = RdCameraServer::with_sender(Some(sender)).with_factory(factory);
+        server.process(1, &[2, msg_id::SELECT_VERSION_REQUEST]).unwrap();
+        server.process(1, &device_added(2, "Cam", "RDCamera_Device_0")).unwrap();
+        assert!(receiver.try_recv().is_err(), "a taken device's channel isn't opened");
+
+        let device = taken.lock().unwrap().pop().expect("the factory was offered the device");
+        assert_eq!(device.device_name, "Cam");
+        assert_eq!(device.channel_name, "RDCamera_Device_0");
+
+        let opened = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&opened);
+        assert!(device.open(Box::new(move |id| *seen.lock().unwrap() = Some(id))));
+        let Ok(ServerEvent::CreateDynamicChannel(build)) = receiver.try_recv() else {
+            panic!("expected a CreateDynamicChannel event");
+        };
+        let mut processor = build(9);
+        assert_eq!(*opened.lock().unwrap(), Some(9), "the opener learns the channel id");
+        assert_eq!(processor.channel_name(), "RDCamera_Device_0");
+        assert_eq!(
+            encoded(&processor.start(9).unwrap()),
+            vec![vec![2, msg_id::ACTIVATE_DEVICE_REQUEST]],
+            "a fresh processor at the negotiated version"
+        );
+
+        // Opened again after a close: another fresh processor.
+        assert!(device.open(Box::new(|_| {})));
+        assert!(matches!(receiver.try_recv(), Ok(ServerEvent::CreateDynamicChannel(_))));
+
+        let removal = [&[2, msg_id::DEVICE_REMOVED_NOTIFICATION][..], b"RDCamera_Device_0\0"].concat();
+        server.process(1, &removal).unwrap();
+        assert_eq!(*removed.lock().unwrap(), ["RDCamera_Device_0"]);
+    }
+
+    #[test]
+    fn a_factory_that_declines_gets_the_channel_opened_at_once() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (factory, taken, _) = taker(false);
+        let mut server = RdCameraServer::with_sender(Some(sender)).with_factory(factory);
+        server.process(1, &device_added(1, "Cam", "RDCamera_Device_0")).unwrap();
+        assert_eq!(taken.lock().unwrap().len(), 1, "it was offered");
+        assert!(matches!(receiver.try_recv(), Ok(ServerEvent::CreateDynamicChannel(_))));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

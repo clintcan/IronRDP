@@ -72,7 +72,8 @@ pub use mt::listener::{ListenerConfig, UdpMultitransportListener};
 pub use mt::{CookieRegistry, MultitransportProvider, TunnelSender, encode_initiate_request, tunnel_channel};
 // (macrdp 19)
 pub use rdcamera::{
-    CameraSampleSink, RDCAMERA_CHANNEL_NAME, RdCameraDeviceProcessor, RdCameraServer, RdCameraServerFactory,
+    CameraDevice, CameraSampleSink, RDCAMERA_CHANNEL_NAME, RdCameraDeviceProcessor, RdCameraServer,
+    RdCameraServerFactory,
 };
 pub use rdpdr::{NoopRdpdrServerBackend, RdpdrServerBackend, RdpdrServerFactory, RdpdrServerMessage};
 pub use rdpdr_drive::{
